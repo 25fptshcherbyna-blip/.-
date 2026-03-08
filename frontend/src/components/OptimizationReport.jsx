@@ -64,8 +64,14 @@ function SymbolCard({ sym, data, loading }) {
           {targetReached && (
             <Badge className="bg-[#00FF94]/20 text-[#00FF94] border-[#00FF94]/40 text-[10px]">TARGET</Badge>
           )}
-          {data.source === "live_backtest" && (
-            <Badge variant="outline" className="border-[#555] text-[#555] text-[10px]">DEFAULT</Badge>
+          {data.filter_type && (
+            <Badge className="text-[9px] px-1 py-0" style={{
+              backgroundColor: data.filter_type === "mtf_strict" ? "#FFD60020" : data.filter_type === "strict" ? "#00FF9420" : "#007AFF20",
+              color: data.filter_type === "mtf_strict" ? "#FFD600" : data.filter_type === "strict" ? "#00FF94" : "#007AFF",
+              borderColor: data.filter_type === "mtf_strict" ? "#FFD60040" : data.filter_type === "strict" ? "#00FF9440" : "#007AFF40",
+            }}>
+              {(data.filter_type || "").toUpperCase().replace("_", " ")}
+            </Badge>
           )}
         </div>
         <button onClick={() => setExpanded(!expanded)} className="text-[#555] hover:text-white">
@@ -160,8 +166,40 @@ function SymbolCard({ sym, data, loading }) {
         </div>
       )}
 
-      {/* Expanded details */}
-      {expanded && (
+      {/* Filter Tier Best Configs */}
+      {data.group_bests && Object.values(data.group_bests).some(Boolean) && (
+        <div className="mb-3">
+          <p className="text-[10px] text-[#555] mb-1.5 font-mono">BEST PER FILTER TIER (val WR)</p>
+          <div className="space-y-1">
+            {[
+              { key: "relaxed",  label: "RELAXED",    color: "#007AFF" },
+              { key: "strict",   label: "STRICT",     color: "#00FF94" },
+              { key: "mtf",      label: "MTF STRICT", color: "#FFD600" },
+            ].map(({ key, label, color }) => {
+              const g = data.group_bests?.[key];
+              if (!g) return null;
+              const gWR = g.val_win_rate ?? 0;
+              const gColor = gWR >= WR_TARGET ? "#00FF94" : gWR >= 50 ? "#FFD600" : "#FF0055";
+              return (
+                <div key={key} className="flex items-center justify-between px-2 py-1 bg-[#121212] border border-[#1c1c1e]">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[9px] font-mono px-1 py-0.5 border" style={{ color, borderColor: color }}>
+                      {label}
+                    </span>
+                    <span className="text-[10px] text-[#555] truncate max-w-[120px]" title={g.config_name}>
+                      {g.config_name}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[10px] font-mono shrink-0">
+                    <span className="text-[#555]">T{g.total_trades}</span>
+                    <span style={{ color: gColor }} className="font-bold">V:{gWR.toFixed(1)}%</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
         <div className="mt-2 space-y-0">
           <MetricRow label="Training Trades" value={data.total_trades} suffix="" />
           <MetricRow label="Validation Trades" value={val.total_trades} suffix="" />

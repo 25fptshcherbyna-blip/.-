@@ -19,6 +19,7 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { toast } from "sonner";
 import OptimizationReport from "@/components/OptimizationReport";
+import { SignalQualityAnalyzer } from "@/components/SignalQualityAnalyzer";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -94,6 +95,11 @@ export default function Backtest() {
 
       {/* Optimization Report – always visible at top */}
       <OptimizationReport />
+
+      {/* Signal Quality Analyzer */}
+      <div className="smi-card p-6" data-testid="signal-quality-section">
+        <SignalQualityAnalyzer />
+      </div>
 
       {/* Configuration Panel */}
       <div className="smi-card p-6">
