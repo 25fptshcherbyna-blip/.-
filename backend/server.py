@@ -5572,6 +5572,9 @@ async def get_optimization_report():
                         (r.get("max_drawdown", 100) < 20.0)
                     ),
                     "source": "live_backtest",
+                    "validation": {},
+                    "adx_min": 25,
+                    "vol_mult": 1.2,
                 }
             except Exception as e:
                 sym_data = {"error": str(e)}
