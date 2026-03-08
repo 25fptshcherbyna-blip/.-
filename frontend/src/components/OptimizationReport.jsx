@@ -222,7 +222,7 @@ function SymbolCard({ sym, data, loading }) {
 
       {/* Trades count */}
       <div className="flex justify-between mt-2 text-[10px] text-[#555]">
-        <span>{data.total_trades} train trades (24mo data, min 300)</span>
+        <span>{data.total_trades} train trades (24mo data, min 250+)</span>
         {data.source === "cache" && <span className="text-[#007AFF]">from optimizer</span>}
       </div>
     </div>

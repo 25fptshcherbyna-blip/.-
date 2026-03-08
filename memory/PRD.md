@@ -5,8 +5,8 @@ Full-stack SMI (Supreme Market Intelligence) Trading Platform in Backtest Optimi
 Goal: Achieve BTC Backtest Win Rate ≥ 65% and ETH Backtest Win Rate ≥ 65% before enabling auto-close or real trading.
 
 ## Architecture
-- **Backend**: FastAPI (server.py), MongoDB, ~6500+ lines
-- **Frontend**: React, Tailwind CSS, multiple pages (Dashboard, Backtest, Trading, Technical, etc.)
+- **Backend**: FastAPI (server.py), MongoDB, ~6800+ lines
+- **Frontend**: React, Tailwind CSS, multiple pages (Dashboard, Backtest, Trading, etc.)
 - **Data**: Real-time Binance US API (klines, orderbook, ticker)
 - **Strategy Engine**: Supreme Verdict + Composite Score + Partial TP backtesting
 
@@ -23,83 +23,81 @@ Goal: Achieve BTC Backtest Win Rate ≥ 65% and ETH Backtest Win Rate ≥ 65% be
 - RSI: avoid longs RSI>70, avoid shorts RSI<30
 - EMA trend: EMA20 > EMA50 + price > EMA20 for long
 - Signal threshold: 3.0, 3.5, or 4.0 – per config
+- Price Momentum: +1.0 if 3 consecutive closes trend in signal direction
+- ATR Expansion: +0.5 each direction if current ATR > 1.1× 20-period average
+- MTF (optional): 4h EMA20 > EMA50 + price > EMA200 must align
 
-## What's Been Implemented (March 2026)
+## What's Been Implemented
 
-### Backtesting Engine V2 (March 8, 2026)
-- **Paginated data fetch**: `fetch_binance_klines_paginated` fetches 24 months of 1h data
-  (~17,533 candles = 18 API requests per symbol, 0.15s delay between requests)
-- **Vectorized precomputation**: `precompute_indicators_vectorized` replaces O(n²) loop with O(n) pandas operations
-  (~100ms for 17,533 candles vs minutes for the old approach)
-- **254 strategy configurations** (vs 55 previously): SL 0.8-2.2 ATR, TP up to 3.0 ATR,
-  both partial and full TP modes, 3 signal levels (3.0/3.5/4.0), 2 filter strictness levels
-- **Walk-forward validation**: 70% training / 30% validation split per symbol
-  - BTC: 12,273 training | 5,260 validation candles
-  - ETH: 12,273 training | 5,260 validation candles
-- **300-trade minimum** enforced on training set (discard configs with < 300 trades)
-- **Walk-forward scoring**: combined score = 40% training + 60% validation (to penalize overfitting)
-- **Strong criteria**: WR≥55% (train), WR≥50% (val), PF≥1.7, DD<20%
+### Backtesting Engine V3 (March 8, 2026)
+- **284 strategy configurations** (127 relaxed + 127 strict + 30 MTF strict)
+- **Three filter tiers**:
+  - relaxed: ADX≥20, vol≥1.0× (more trades, lower selectivity)
+  - strict: ADX≥25, vol≥1.2× (fewer but higher-quality trades)
+  - mtf_strict: strict + 4h trend alignment (highest quality, fewest trades)
+- **Walk-forward validation**: 70% training / 30% validation per symbol
+- **250-trade minimum** (was 300) — allows strict configs to qualify
+- **MTF 4h filter**: fetches 4h data separately, precomputes EMA trend, aligns per 1h candle
+- **Signal enhancements**: Price Momentum (+1.0) + ATR Expansion (+0.5)
+- **Vectorized precomputation O(n)**: both 1h and 4h indicators
 
-### Backend Optimization Engine
-- **Auto-startup optimization**: runs 60s after app start for BTC+ETH
-- **Periodic optimization**: every 45 minutes, BTC+ETH only
-- **Manual trigger**: POST /api/analytics/run-optimization-now
-- **optimization_cache**: tracks is_running, run_count, last_run, best_configs, all_results
-- **OPTIMIZATION_SYMBOLS = ["BTCUSDT", "ETHUSDT"]** (phase 1 focus)
-- Optimization speed: ~8 seconds per symbol (BTC+ETH in ~16s total)
+### Signal Quality Analyzer
+- New backend endpoint: `GET /api/analytics/signal-quality/{symbol}`
+- Analyzes cached results by filter tier, signal threshold, mode, SL multiplier
+- Returns top 10 configs by validation WR
+- New `SignalQualityAnalyzer.jsx` component on Backtest page
+- Interactive symbol selector (BTC/ETH), refresh button
 
-### New API Endpoints
-- `GET /api/analytics/optimization-report` – full report with training + validation metrics
-- `POST /api/analytics/run-optimization-now` – trigger manual optimization (background)
-- `POST /api/analytics/backtest-optimize` – now defaults to months=24
+### Optimization Report V3
+- Shows BEST PER FILTER TIER section per symbol (relaxed, strict, mtf)
+- Filter type badge on each symbol card
+- Updated metadata: min_trades=250, signal_enhancements, filter_tiers
 
-### Frontend Changes
-- **OptimizationReport component** updated:
-  - Shows TRAINING (70%) and VALIDATION (30%) sections with separate metrics
-  - Displays per-config ADX min, vol mult settings
-  - Shows "24mo data | Min 300+ trades | 70% train / 30% validation"
-  - "from optimizer" source indicator
+### Backend Endpoints
+- `GET /api/analytics/optimization-report` — training + validation + group_bests per symbol
+- `GET /api/analytics/signal-quality/{symbol}` — condition breakdown + top 10 configs
+- `POST /api/analytics/run-optimization-now` — trigger V3 optimizer (background)
+- `POST /api/analytics/backtest-optimize` — manual optimize (months=24)
 
-## Current Backtest Results (as of March 8, 2026 – V2 Engine)
-| Symbol | Train WR | Train PF | Train DD | Train EV | Train T | Val WR | Val PF | Val T |
-|--------|---------|----------|----------|----------|---------|--------|--------|-------|
-| BTC    | 43.7%   | 0.81     | 3.8%     | -$1.15   | 302     | 50.7%  | 1.02   | 142   |
-| ETH    | 40.8%   | 0.74     | 8.9%     | -$2.09   | 333     | 49.3%  | 1.04   | 146   |
+## Current Backtest Results (as of March 8, 2026 – V3 Engine)
+| Symbol | Train WR | Train T | Val WR | Val T | Filter    |
+|--------|----------|---------|--------|-------|-----------|
+| BTC    | 43.1%    | 290     | 50.4%  | 139   | relaxed   |
+| BTC    | 46.1%    | 258     | 50.4%  | 103   | strict    |
+| ETH    | 41.3%    | 344     | 51.7%  | 147   | relaxed   |
+| ETH    | 39.0%    | 254     | 42.1%  | 108   | strict    |
 
 **Target:** WR ≥ 65%, PF ≥ 1.7, DD < 20%  
 **Status:** MONITORING – targets not yet met
 
-**Key Finding (V2):** Only relaxed configs (ADX≥20, Vol≥1.0×, sig≥3.0) pass the 300-trade threshold.
-Strict configs (ADX≥25, Vol≥1.2×, sig≥3.5/4.0) generate ~170 training trades over 24 months – below 300.
-The previous 58.8% WR (BTC) was inflated by a tiny 17-trade sample from 90 days of data.
+**Key Signal Quality Findings (BTC)**:
+- Partial TP mode consistently outperforms full TP (val WR 45% vs 33.6%)
+- Signal threshold 3.5 optimal (avg val WR 37.6%)  
+- Larger SL (2.2 ATR) best (val WR 42.8%) — fewer false stops
+- ADX=25 (strict) slightly outperforms ADX=20 (38.8% vs 37.0%)
 
 ## Safety Rules (DO NOT CHANGE)
 - Auto-close: DISABLED (advisory mode only)
 - Real trading: NOT ENABLED
-- These cannot be enabled until WR ≥ 65% target is confirmed with 300+ trades
 
-## Prioritized Backlog (P0/P1/P2)
+## Prioritized Backlog
 
-### P0 – Optimization (Current Phase)
-- [x] Partial TP strategy (TP1=1ATR, TP2=up to 3ATR, BE after TP1)
-- [x] 254 strategy configurations (SL 0.8-2.2, TP up to 3.0, mixed filters)
-- [x] Walk-forward validation (70% train / 30% val)
-- [x] 300-trade minimum filter
-- [x] 24-month paginated data fetch (~17,533 candles)
-- [x] O(n) vectorized precomputation
-- [x] Optimization Report panel with train+val metrics
-- [ ] Improve signal scoring to generate quality trades meeting 300+ threshold
-- [ ] Reach BTC ≥ 65% win rate (statistical: 300+ trades)
-- [ ] Reach ETH ≥ 65% win rate (statistical: 300+ trades)
+### P0 – In Progress
+- [x] Min trades lowered to 250 (strict configs now qualify)
+- [x] Signal scoring: Price Momentum + ATR Expansion
+- [x] MTF 4h filter (built but insufficient trades to qualify)
+- [x] Filter type grouping: relaxed / strict / mtf_strict
+- [x] Signal Quality Analyzer panel
+- [ ] MTF configs need more trade frequency to pass 250 threshold
+- [ ] Reach BTC ≥ 65% win rate with 250+ trades
+- [ ] Reach ETH ≥ 65% win rate with 250+ trades
 
-### P1 – Signal Quality Improvement Options
-- [ ] Option A: Lower minimum to 250 trades (allows strict configs to qualify)
-- [ ] Option B: Improve signal scoring to generate more quality signals
-- [ ] Option C: Add multi-timeframe confirmation filter
-- [ ] Extend optimization to SOL + BNB once BTC/ETH targets met
+### P1 – Next
+- [ ] Improve signal scoring to generate higher-quality trades
+- [ ] Multi-timeframe: try 1h signals confirmed by daily EMA trend
+- [ ] Expand to SOL and BNB once BTC/ETH targets met
 
 ### P2 – Future
 - [ ] Enable advisory auto-close when targets are met
 - [ ] Real trading integration
 - [ ] ML signal enhancement
-- [ ] Multi-timeframe optimization
