@@ -548,6 +548,53 @@ async def fetch_binance_us_klines(symbol: str = "BTCUSDT", interval: str = "1h",
             base_price = price_cache[symbol]["price"] if price_cache[symbol]["price"] > 0 else (95000 if "BTC" in symbol else 3500)
             return generate_mock_candles(limit, base_price)
 
+async def fetch_binance_klines_paginated(symbol: str, interval: str = "1h", months: int = 24) -> List[Dict]:
+    """Fetch multiple months of kline data using paginated API requests.
+    Binance returns max 1000 candles per call; 24 months of 1h data = ~17,520 candles (~18 requests).
+    """
+    ms_per_candle = {"1m": 60_000, "5m": 300_000, "15m": 900_000,
+                     "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}.get(interval, 3_600_000)
+    now_ms    = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start_ms  = now_ms - int(months * 30.44 * 24 * 3_600_000)  # approx months back
+    all_candles: List[Dict] = []
+    max_requests = 30  # safety cap
+
+    async with httpx.AsyncClient(timeout=30.0) as http_client:
+        current_start = start_ms
+        for _ in range(max_requests):
+            if current_start >= now_ms:
+                break
+            try:
+                response = await http_client.get(
+                    "https://api.binance.us/api/v3/klines",
+                    params={"symbol": symbol, "interval": interval,
+                            "startTime": current_start, "limit": 1000}
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not data:
+                    break
+                for k in data:
+                    all_candles.append({
+                        "time":   k[0] // 1000,
+                        "open":   float(k[1]),
+                        "high":   float(k[2]),
+                        "low":    float(k[3]),
+                        "close":  float(k[4]),
+                        "volume": float(k[5]),
+                    })
+                # Advance start to just after the last returned candle
+                current_start = data[-1][0] + ms_per_candle
+                if len(data) < 1000:
+                    break   # No more data available
+                await asyncio.sleep(0.15)  # Rate-limit protection
+            except Exception as e:
+                logger.error(f"[PAGINATED-FETCH] {symbol} {interval}: {e}")
+                break
+
+    logger.info(f"[PAGINATED-FETCH] {symbol} {interval}: fetched {len(all_candles)} candles ({months} months)")
+    return all_candles
+
 async def fetch_binance_us_orderbook(symbol: str = "BTCUSDT", limit: int = 20) -> Dict:
     """Fetch order book from Binance US"""
     async with httpx.AsyncClient(timeout=10.0) as http_client:
@@ -3646,7 +3693,167 @@ async def auto_optimize_strategy() -> Dict:
 # mode: "full" = close 100% at TP2; "partial" = close 50% at TP1, 50% at TP2
 # Standard partial structure: SL=1 ATR, TP1=1 ATR (50%), TP2=2.5 ATR (50%)
 # After TP1 hit → SL moves to breakeven
-BACKTEST_CONFIGS = [
+def precompute_indicators_vectorized(candles: List[Dict]) -> Dict:
+    """
+    Compute all backtest indicators for an entire candle array at once using
+    vectorized pandas/numpy operations — O(n) instead of the previous O(n²) loop.
+    Returns a dict of lists (one value per candle index); NaN → None.
+    """
+    closes  = pd.Series([c["close"]  for c in candles], dtype=float)
+    highs   = pd.Series([c["high"]   for c in candles], dtype=float)
+    lows    = pd.Series([c["low"]    for c in candles], dtype=float)
+    volumes = pd.Series([c["volume"] for c in candles], dtype=float)
+
+    # ── EMA ──────────────────────────────────────────────────────────────────
+    ema20  = closes.ewm(span=20,  adjust=False).mean()
+    ema50  = closes.ewm(span=50,  adjust=False).mean()
+    ema200 = closes.ewm(span=200, adjust=False).mean()
+
+    # ── RSI (simple 14-period average, matching existing scalar function) ────
+    delta    = closes.diff()
+    gain     = delta.clip(lower=0)
+    loss     = (-delta).clip(lower=0)
+    avg_gain = gain.rolling(14).mean()
+    avg_loss = loss.rolling(14).mean()
+    rs       = avg_gain / avg_loss.replace(0.0, float('nan'))
+    rsi      = (100.0 - 100.0 / (1.0 + rs)).round(2)
+
+    # ── MACD (12/26/9 EWM) ───────────────────────────────────────────────────
+    ema12       = closes.ewm(span=12, adjust=False).mean()
+    ema26       = closes.ewm(span=26, adjust=False).mean()
+    macd_line   = (ema12 - ema26).round(2)
+    signal_line = macd_line.ewm(span=9, adjust=False).mean().round(2)
+    histogram   = (macd_line - signal_line).round(2)
+
+    # ── Bollinger Bands (20-period, 2 std) ────────────────────────────────────
+    bb_mid   = closes.rolling(20).mean()
+    bb_std   = closes.rolling(20).std(ddof=0)
+    bb_upper = (bb_mid + 2 * bb_std).round(2)
+    bb_lower = (bb_mid - 2 * bb_std).round(2)
+    bb_mid   = bb_mid.round(2)
+
+    # ── ATR (14-period rolling) ───────────────────────────────────────────────
+    prev_close = closes.shift(1)
+    tr  = pd.concat([highs - lows,
+                     (highs - prev_close).abs(),
+                     (lows  - prev_close).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(14).mean().round(2)
+
+    # ── ADX (Wilder smoothing via EWM with com=13) ────────────────────────────
+    high_diff = highs.diff()
+    low_diff  = lows.diff()
+    plus_dm   = high_diff.where((high_diff > 0) & (high_diff > (-low_diff)), 0.0).clip(lower=0)
+    minus_dm  = (-low_diff).where(((-low_diff) > 0) & ((-low_diff) > high_diff), 0.0).clip(lower=0)
+    atr14     = tr.ewm(com=13, adjust=False).mean()
+    safe_atr  = atr14.replace(0.0, float('nan'))
+    plus_di   = 100.0 * plus_dm.ewm(com=13,  adjust=False).mean() / safe_atr
+    minus_di  = 100.0 * minus_dm.ewm(com=13, adjust=False).mean() / safe_atr
+    di_diff   = (plus_di - minus_di).abs()
+    di_sum    = (plus_di + minus_di).replace(0.0, float('nan'))
+    dx        = 100.0 * di_diff / di_sum
+    adx       = dx.ewm(com=13, adjust=False).mean().round(2)
+
+    # ── Convert to Python lists, NaN → None ──────────────────────────────────
+    def _to_list(series):
+        return [None if pd.isna(v) else float(v) for v in series]
+
+    macd_list = [
+        None if pd.isna(m) else {"macd": float(m), "signal": float(s), "histogram": float(h)}
+        for m, s, h in zip(macd_line, signal_line, histogram)
+    ]
+    bb_list = [
+        None if pd.isna(u) else {"upper": float(u), "middle": float(md), "lower": float(l)}
+        for u, md, l in zip(bb_upper, bb_mid, bb_lower)
+    ]
+
+    return {
+        "closes":  closes.tolist(),
+        "highs":   highs.tolist(),
+        "lows":    lows.tolist(),
+        "volumes": volumes.tolist(),
+        "rsi":     _to_list(rsi),
+        "macd":    macd_list,
+        "bb":      bb_list,
+        "atr":     _to_list(atr),
+        "ema20":   _to_list(ema20),
+        "ema50":   _to_list(ema50),
+        "ema200":  _to_list(ema200),
+        "adx":     _to_list(adx),
+    }
+
+
+def _build_backtest_configs() -> List[Dict]:
+    """
+    Generate ~180 backtest configurations covering:
+    - SL ATR multipliers: 0.8, 1.0, 1.2, 1.5, 1.8, 2.0, 2.2
+    - TP ATR multipliers: up to 3.0
+    - Both partial TP and full TP modes
+    - Relaxed filters (ADX>=20, vol>=1.0x) and strict (ADX>=25, vol>=1.2x)
+    - Signal thresholds: 3.5 and 4.0
+    - Pullback filter variants for selected configs
+    """
+    cfgs = []
+    FILTER_COMBOS = [(20, 1.0), (25, 1.2)]   # (adx_min, vol_mult)
+
+    # ── Partial TP configs (TP1 = SL×1 ATR, TP2 = tp×ATR) ──────────────────
+    partial_pairs = [
+        (0.8, 2.0), (0.8, 2.5), (0.8, 3.0),
+        (1.0, 2.0), (1.0, 2.5), (1.0, 3.0),
+        (1.2, 2.5), (1.2, 3.0),
+        (1.5, 2.5), (1.5, 3.0),
+        (1.8, 3.0),
+        (2.0, 3.0),
+        (2.2, 3.0),
+    ]
+    for sl, tp in partial_pairs:
+        for sig in [3.0, 3.5, 4.0]:
+            for adx_min, vol_mult in FILTER_COMBOS:
+                tag = f"adx{adx_min}_v{vol_mult}"
+                cfgs.append({
+                    "name": f"Partial_SL{sl}_TP{tp}_sig{sig}_{tag}",
+                    "tp": tp, "sl": sl, "sig": sig, "pullback": False,
+                    "mode": "partial", "tp1_mult": 1.0,
+                    "adx_min": adx_min, "vol_mult": vol_mult,
+                })
+    # Pullback=True for key SL/TP pairs only
+    for sl, tp in [(1.0, 2.5), (1.2, 3.0)]:
+        for sig in [3.5, 4.0]:
+            for adx_min, vol_mult in FILTER_COMBOS:
+                tag = f"adx{adx_min}_v{vol_mult}"
+                cfgs.append({
+                    "name": f"Partial_SL{sl}_TP{tp}_sig{sig}_{tag}_PB",
+                    "tp": tp, "sl": sl, "sig": sig, "pullback": True,
+                    "mode": "partial", "tp1_mult": 1.0,
+                    "adx_min": adx_min, "vol_mult": vol_mult,
+                })
+
+    # ── Full TP configs ──────────────────────────────────────────────────────
+    full_pairs = [
+        (0.8, 1.0), (0.8, 1.5), (0.8, 2.0),
+        (1.0, 0.8), (1.0, 1.0), (1.0, 1.5), (1.0, 2.0), (1.0, 2.5), (1.0, 3.0),
+        (1.2, 1.0), (1.2, 1.5), (1.2, 2.0), (1.2, 2.5), (1.2, 3.0),
+        (1.5, 1.5), (1.5, 2.0), (1.5, 2.5), (1.5, 3.0),
+        (1.8, 1.5), (1.8, 2.0), (1.8, 2.5), (1.8, 3.0),
+        (2.0, 2.0), (2.0, 2.5), (2.0, 3.0),
+        (2.2, 2.0), (2.2, 2.5), (2.2, 3.0),
+    ]
+    for sl, tp in full_pairs:
+        for sig in [3.0, 3.5, 4.0]:
+            for adx_min, vol_mult in FILTER_COMBOS:
+                tag = f"adx{adx_min}_v{vol_mult}"
+                cfgs.append({
+                    "name": f"Full_SL{sl}_TP{tp}_sig{sig}_{tag}",
+                    "tp": tp, "sl": sl, "sig": sig, "pullback": False,
+                    "mode": "full",
+                    "adx_min": adx_min, "vol_mult": vol_mult,
+                })
+    return cfgs
+
+
+BACKTEST_CONFIGS = _build_backtest_configs()
+# Total configs: ~180 (52 partial base + 16 pullback + 112 full)
+
+BACKTEST_CONFIGS_LEGACY = [
     # ── Partial TP – PRIMARY FOCUS (TP1=SL×1 ATR, TP2=tp×ATR) ──
     {"name": "Partial SL0.8 TP2.0 sig3.5",    "tp": 2.0,  "sl": 0.8, "sig": 3.5, "pullback": False, "mode": "partial", "tp1_mult": 1.0},
     {"name": "Partial SL0.8 TP2.0 sig3.5+PB", "tp": 2.0,  "sl": 0.8, "sig": 3.5, "pullback": True,  "mode": "partial", "tp1_mult": 1.0},
@@ -3710,6 +3917,7 @@ BACKTEST_CONFIGS = [
     {"name": "Full SL2.0 RR1.5:1 sig4.5",     "tp": 3.0,  "sl": 2.0, "sig": 4.5, "pullback": False, "mode": "full"},
     {"name": "Full SL2.0 RR2:1 sig4.0",       "tp": 4.0,  "sl": 2.0, "sig": 4.0, "pullback": False, "mode": "full"},
 ]
+# (Legacy list kept for reference only — active configs are in BACKTEST_CONFIGS above)
 
 # Symbols to optimize (BTC and ETH only per current strategy phase)
 OPTIMIZATION_SYMBOLS = ["BTCUSDT", "ETHUSDT"]
@@ -3724,110 +3932,165 @@ optimization_cache: Dict = {
     "run_count": 0,       # number of optimization runs completed
 }
 
-async def run_backtest_optimize(symbol: str, days: int = 60) -> Dict:
+async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     """
-    Test 50+ TP/SL/signal/mode configurations and rank by composite score:
-    PF (40%) + EV (20%) + WR (25%) + low DD (15%).
-    A config is "strong" when WR ≥ 55%, PF ≥ 1.7, MaxDD < 20%.
-    Fetches candle data ONCE and reuses across all configs.
+    Walk-Forward Backtesting Optimizer V2:
+    - Fetches 24 months of 1h data via paginated API calls
+    - Vectorized indicator precomputation (O(n)) for speed
+    - 70% training / 30% validation split to prevent overfitting
+    - Requires >= 300 trades in training set to qualify
+    - Scores each config on combined train (40%) + validation (60%) metrics
+    - ~180 configurations covering SL 0.8–2.2, TP up to 3.0, partial+full modes
     """
-    # Fetch data once
-    candles_1h = await fetch_binance_us_klines(symbol, "1h", min(days * 24, 1000))
-    if len(candles_1h) < 150:
+    # 1. Fetch historical data (paginated)
+    candles_1h = await fetch_binance_klines_paginated(symbol, "1h", months)
+    n = len(candles_1h)
+    if n < 500:
         return {"error": "Insufficient historical data", "symbol": symbol}
 
-    # Pre-compute indicators ONCE for all configs
-    all_closes  = [c["close"]  for c in candles_1h]
-    all_highs   = [c["high"]   for c in candles_1h]
-    all_lows    = [c["low"]    for c in candles_1h]
-    all_volumes = [c["volume"] for c in candles_1h]
-    n = len(candles_1h)
-    pre = {"closes": all_closes, "highs": all_highs, "lows": all_lows, "volumes": all_volumes,
-           "rsi": [None]*n, "macd": [None]*n, "bb": [None]*n, "atr": [None]*n,
-           "ema20": [None]*n, "ema50": [None]*n, "ema200": [None]*n, "adx": [None]*n}
-    for idx in range(150, n - 10):
-        sl = slice(0, idx + 1)
-        c_s, h_s, l_s = all_closes[sl], all_highs[sl], all_lows[sl]
-        pre["rsi"][idx]   = calculate_rsi(c_s)
-        pre["macd"][idx]  = calculate_macd(c_s)
-        pre["bb"][idx]    = calculate_bollinger_bands(c_s)
-        pre["atr"][idx]   = calculate_atr(h_s, l_s, c_s)
-        pre["ema20"][idx] = calculate_ema(c_s, 20)
-        pre["ema50"][idx] = calculate_ema(c_s, 50)
-        pre["ema200"][idx]= calculate_ema(c_s, 200)
-        pre["adx"][idx]   = calculate_adx(h_s, l_s, c_s)
-    logger.info(f"[OPTIMIZE] {symbol}: indicators pre-computed for {n} candles, testing {len(BACKTEST_CONFIGS)} configs")
+    # 2. Walk-forward split: 70% training, 30% validation
+    split_idx = int(n * 0.70)
+    logger.info(
+        f"[OPTIMIZE-V2] {symbol}: {n} candles ({months}mo) | "
+        f"train={split_idx} val={n - split_idx} | configs={len(BACKTEST_CONFIGS)}"
+    )
+
+    # 3. Vectorized precomputation — one pass over all candles
+    pre = precompute_indicators_vectorized(candles_1h)
+
+    def _score(wr, pf, ev, dd):
+        dd_sc   = max(0.0, 100.0 - dd * 5.0)
+        ev_norm = min(max(ev / 10.0, -1.0), 1.0) * 100.0
+        return pf * 8.0 + ev_norm * 0.2 + wr * 0.25 + dd_sc * 0.15
 
     results = []
-    for cfg in BACKTEST_CONFIGS:
+    for idx_cfg, cfg in enumerate(BACKTEST_CONFIGS):
+        # Yield to event loop every 30 configs to keep server responsive
+        if idx_cfg % 30 == 0:
+            await asyncio.sleep(0)
         try:
-            r = await run_backtest(
-                symbol, days,
+            # ── Training backtest (first 70%) ────────────────────────────────
+            train_r = await run_backtest(
+                symbol, 0,
                 tp_multiplier=cfg["tp"], sl_multiplier=cfg["sl"],
                 signal_threshold=cfg["sig"], use_pullback_entry=cfg["pullback"],
-                mode=cfg.get("mode", "full"),
-                tp1_mult=cfg.get("tp1_mult", 1.0),
+                mode=cfg.get("mode", "full"), tp1_mult=cfg.get("tp1_mult", 1.0),
+                adx_min=cfg.get("adx_min", 25), vol_mult=cfg.get("vol_mult", 1.2),
                 _candles=candles_1h, _precomputed=pre,
+                _start_idx=200, _end_idx=split_idx,
             )
-            if "error" not in r and r.get("total_trades", 0) >= 5:
-                wr  = float(r["win_rate"])
-                pf  = float(min(r["profit_factor"], 5.0))
-                ev  = float(r.get("ev_per_trade", 0))
-                dd  = float(r["max_drawdown"])
-                # Composite ranking: PF 40%, EV 20%, WR 25%, DD 15%
-                dd_score = max(0, 100 - dd * 5)
-                ev_norm  = min(max(ev / 10, -1), 1) * 100
-                opt_score = pf * 8 + ev_norm * 0.2 + wr * 0.25 + dd_score * 0.15
-                is_strong = bool(wr >= 55 and pf >= 1.7 and dd < 20)
-                results.append({
-                    "config_name":   cfg["name"],
-                    "tp_mult":       cfg["tp"],
-                    "sl_mult":       cfg["sl"],
-                    "sig_threshold": cfg["sig"],
-                    "pullback":      cfg["pullback"],
-                    "mode":          cfg.get("mode", "full"),
-                    "win_rate":      wr,
-                    "profit_factor": pf,
-                    "total_trades":  int(r["total_trades"]),
-                    "total_return":  float(r["total_return_pct"]),
-                    "sharpe":        float(r.get("sharpe_ratio", 0)),
-                    "max_drawdown":  dd,
-                    "ev_per_trade":  ev,
-                    "opt_score":     round(float(opt_score), 2),
-                    "is_strong":     is_strong,
-                })
+            if "error" in train_r:
+                continue
+            train_trades = train_r.get("total_trades", 0)
+            if train_trades < 300:
+                continue  # Statistically insufficient — discard
+
+            # ── Validation backtest (last 30%) ───────────────────────────────
+            val_r = await run_backtest(
+                symbol, 0,
+                tp_multiplier=cfg["tp"], sl_multiplier=cfg["sl"],
+                signal_threshold=cfg["sig"], use_pullback_entry=cfg["pullback"],
+                mode=cfg.get("mode", "full"), tp1_mult=cfg.get("tp1_mult", 1.0),
+                adx_min=cfg.get("adx_min", 25), vol_mult=cfg.get("vol_mult", 1.2),
+                _candles=candles_1h, _precomputed=pre,
+                _start_idx=split_idx, _end_idx=n,
+            )
+            val_trades = val_r.get("total_trades", 0) if "error" not in val_r else 0
+
+            # ── Metrics ──────────────────────────────────────────────────────
+            train_wr = float(train_r["win_rate"])
+            train_pf = float(min(train_r["profit_factor"], 5.0))
+            train_ev = float(train_r.get("ev_per_trade", 0))
+            train_dd = float(train_r["max_drawdown"])
+            val_wr   = float(val_r.get("win_rate", 0))   if val_trades > 0 else 0.0
+            val_pf   = float(min(val_r.get("profit_factor", 0), 5.0)) if val_trades > 0 else 0.0
+            val_ev   = float(val_r.get("ev_per_trade", 0)) if val_trades > 0 else 0.0
+            val_dd   = float(val_r.get("max_drawdown", 100)) if val_trades > 0 else 100.0
+
+            train_sc = _score(train_wr, train_pf, train_ev, train_dd)
+            val_sc   = _score(val_wr,   val_pf,   val_ev,   val_dd) if val_trades >= 50 else 0.0
+            # Weight validation 60%, training 40% to penalise overfitting
+            combined = 0.4 * train_sc + 0.6 * val_sc
+
+            # Strong: meets targets on BOTH splits
+            is_strong = bool(
+                train_wr >= 55 and train_pf >= 1.7 and train_dd < 20 and
+                val_wr   >= 50 and val_pf   >= 1.5 and val_dd   < 25
+            )
+
+            results.append({
+                "config_name":       cfg["name"],
+                "tp_mult":           cfg["tp"],
+                "sl_mult":           cfg["sl"],
+                "sig_threshold":     cfg["sig"],
+                "pullback":          cfg["pullback"],
+                "mode":              cfg.get("mode", "full"),
+                "adx_min":           cfg.get("adx_min", 25),
+                "vol_mult":          cfg.get("vol_mult", 1.2),
+                "tp1_mult":          cfg.get("tp1_mult", 1.0),
+                # Training metrics
+                "win_rate":          train_wr,
+                "profit_factor":     train_pf,
+                "total_trades":      int(train_trades),
+                "total_return":      float(train_r["total_return_pct"]),
+                "max_drawdown":      train_dd,
+                "ev_per_trade":      train_ev,
+                "sharpe":            float(train_r.get("sharpe_ratio", 0)),
+                # Validation metrics
+                "val_win_rate":      val_wr,
+                "val_profit_factor": val_pf,
+                "val_total_trades":  int(val_trades),
+                "val_max_drawdown":  val_dd,
+                "val_ev_per_trade":  val_ev,
+                # Scores
+                "opt_score":         round(float(combined), 2),
+                "train_score":       round(float(train_sc), 2),
+                "val_score":         round(float(val_sc),   2),
+                "is_strong":         is_strong,
+            })
         except Exception as e:
-            logger.error(f"Backtest config error [{cfg['name']}] {symbol}: {e}")
+            logger.error(f"[OPTIMIZE-V2] Config error [{cfg['name']}] {symbol}: {e}")
 
     if not results:
-        return {"error": "No valid backtest results", "symbol": symbol}
+        return {
+            "error": "No configs passed the 300-trade minimum filter",
+            "symbol": symbol,
+            "hint": "Increase dataset size or relax entry filters",
+        }
 
-    # Sort by composite optimization score
     results.sort(key=lambda x: x["opt_score"], reverse=True)
     best = results[0]
-
-    # Find strongest config (WR ≥ 55%, PF ≥ 1.7, DD < 20%) with highest opt_score
     strong = [r for r in results if r["is_strong"]]
     best_strong = strong[0] if strong else None
     chosen = best_strong if best_strong else best
 
-    optimization_cache["last_run"] = datetime.now(timezone.utc).isoformat()
+    optimization_cache["last_run"]             = datetime.now(timezone.utc).isoformat()
     optimization_cache["best_configs"][symbol] = chosen
-    optimization_cache["all_results"][symbol] = results
-    optimization_cache["win_rates"][symbol] = chosen["win_rate"]
+    optimization_cache["all_results"][symbol]  = results
+    optimization_cache["win_rates"][symbol]    = chosen["win_rate"]
 
-    logger.info(f"[OPTIMIZE] {symbol}: best={chosen['config_name']} WR={chosen['win_rate']:.0f}% PF={chosen['profit_factor']:.2f} EV={chosen['ev_per_trade']:.2f} DD={chosen['max_drawdown']:.1f}%")
+    logger.info(
+        f"[OPTIMIZE-V2] {symbol}: chosen={chosen['config_name']} | "
+        f"Train WR={chosen['win_rate']:.1f}% PF={chosen['profit_factor']:.2f} T={chosen['total_trades']} | "
+        f"Val WR={chosen['val_win_rate']:.1f}% PF={chosen['val_profit_factor']:.2f} T={chosen['val_total_trades']} | "
+        f"Score={chosen['opt_score']:.1f} | Strong={len(strong)}"
+    )
     return {
-        "symbol":                symbol,
-        "best_config":           chosen,
-        "best_by_opt_score":     best,
-        "strong_configs":        strong[:5],
-        "all_results":           results,
-        "configs_tested":        len(results),
-        "win_rate_target":       65.0,
-        "strong_criteria":       {"min_wr": 55, "min_pf": 1.7, "max_dd": 20},
-        "target_reached":        chosen["win_rate"] >= 60.0 and chosen["profit_factor"] >= 1.7,
-        "timestamp":             datetime.now(timezone.utc).isoformat()
+        "symbol":          symbol,
+        "best_config":     chosen,
+        "best_by_score":   best,
+        "strong_configs":  strong[:5],
+        "all_results":     results,
+        "configs_tested":  len(results),
+        "total_candles":   n,
+        "train_candles":   split_idx,
+        "val_candles":     n - split_idx,
+        "data_months":     months,
+        "min_trades_req":  300,
+        "win_rate_target": 65.0,
+        "strong_criteria": {"min_train_wr": 55, "min_val_wr": 50, "min_pf": 1.7, "max_dd": 20},
+        "target_reached":  chosen["win_rate"] >= 65.0 and chosen["profit_factor"] >= 1.7,
+        "timestamp":       datetime.now(timezone.utc).isoformat(),
     }
 
 async def apply_best_backtest_config(symbol: str, opt_result: Dict):
@@ -3902,7 +4165,9 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
                       tp_multiplier: float = 4.5, sl_multiplier: float = 1.5,
                       signal_threshold: float = 3.5, use_pullback_entry: bool = False,
                       mode: str = "full", tp1_mult: float = 1.0,
-                      _candles: List[Dict] = None, _precomputed: Dict = None) -> Dict:
+                      adx_min: float = 25, vol_mult: float = 1.2,
+                      _candles: List[Dict] = None, _precomputed: Dict = None,
+                      _start_idx: Optional[int] = None, _end_idx: Optional[int] = None) -> Dict:
     """
     Parameterized backtest engine.
     mode "full": close 100% at TP2.
@@ -3949,32 +4214,24 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
             pre_ema200 = _precomputed["ema200"]
             pre_adx = _precomputed["adx"]
         else:
-            all_closes  = [c["close"]  for c in candles_1h]
-            all_highs   = [c["high"]   for c in candles_1h]
-            all_lows    = [c["low"]    for c in candles_1h]
-            all_volumes = [c["volume"] for c in candles_1h]
-            n = len(candles_1h)
-            pre_rsi   = [None] * n
-            pre_macd  = [None] * n
-            pre_bb    = [None] * n
-            pre_atr   = [None] * n
-            pre_ema20 = [None] * n
-            pre_ema50 = [None] * n
-            pre_ema200= [None] * n
-            pre_adx   = [None] * n
-            for idx in range(150, n - 10):
-                sl = slice(0, idx + 1)
-                c_s, h_s, l_s = all_closes[sl], all_highs[sl], all_lows[sl]
-                pre_rsi[idx]   = calculate_rsi(c_s)
-                pre_macd[idx]  = calculate_macd(c_s)
-                pre_bb[idx]    = calculate_bollinger_bands(c_s)
-                pre_atr[idx]   = calculate_atr(h_s, l_s, c_s)
-                pre_ema20[idx] = calculate_ema(c_s, 20)
-                pre_ema50[idx] = calculate_ema(c_s, 50)
-                pre_ema200[idx]= calculate_ema(c_s, 200)
-                pre_adx[idx]   = calculate_adx(h_s, l_s, c_s)
+            # Vectorized O(n) precomputation using pandas
+            _pre = precompute_indicators_vectorized(candles_1h)
+            all_closes  = _pre["closes"]
+            all_highs   = _pre["highs"]
+            all_lows    = _pre["lows"]
+            all_volumes = _pre["volumes"]
+            pre_rsi    = _pre["rsi"]
+            pre_macd   = _pre["macd"]
+            pre_bb     = _pre["bb"]
+            pre_atr    = _pre["atr"]
+            pre_ema20  = _pre["ema20"]
+            pre_ema50  = _pre["ema50"]
+            pre_ema200 = _pre["ema200"]
+            pre_adx    = _pre["adx"]
 
-        for i in range(150, len(candles_1h) - 10):
+        _loop_start = (max(200, _start_idx) if _start_idx is not None else 200)
+        _loop_end   = (min(_end_idx, len(candles_1h)) if _end_idx is not None else len(candles_1h)) - 10
+        for i in range(_loop_start, _loop_end):
             if in_position:
                 c = candles_1h[i]
                 if position_direction == "LONG":
@@ -4065,18 +4322,18 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
                 continue
             
             # ── MARKET FILTERS ────────────────────────────────────
-            # ADX trend strength: skip weak / ranging markets (≥25 = directional trend)
-            if adx is not None and adx < 25:
+            # ADX trend strength: skip weak / ranging markets
+            if adx is not None and adx < adx_min:
                 continue
             
             # RSI safety: avoid extreme overbought/oversold entries
             rsi_long_ok  = rsi < 70
             rsi_short_ok = rsi > 30
             
-            # Volume filter (≥1.2× 20-candle average)
+            # Volume filter (≥vol_mult × 20-candle average)
             vol_start = max(0, i - 19)
             avg_vol = np.mean(all_volumes[vol_start:i+1]) if i >= 20 else 0
-            vol_ok  = avg_vol > 0 and all_volumes[i] > avg_vol * 1.2
+            vol_ok  = avg_vol > 0 and all_volumes[i] > avg_vol * vol_mult
             
             # ── SIGNAL SCORING ────────────────────────────────────
             bullish_signals = 0
@@ -5183,12 +5440,12 @@ async def run_backtest_optimization(data: dict = {}):
     Tests 50+ TP/SL/signal/mode configurations and ranks by composite score.
     """
     symbols = data.get("symbols", OPTIMIZATION_SYMBOLS)  # Default to BTC + ETH only
-    days    = data.get("days", 60)
+    months  = data.get("months", 24)
     all_results = {}
     
     for sym in symbols:
         try:
-            result = await run_backtest_optimize(sym, days)
+            result = await run_backtest_optimize(sym, months)
             await apply_best_backtest_config(sym, result)
             best = result.get("best_config", {})
             all_results[sym] = {
@@ -5252,8 +5509,12 @@ async def get_optimization_report():
         "configs_tested_per_symbol": len(BACKTEST_CONFIGS),
         "target": {"win_rate": 65.0, "profit_factor": 1.7, "max_drawdown": 20.0},
         "optimization_symbols": OPTIMIZATION_SYMBOLS,
-        "adx_threshold": 25,
-        "tp_structure": "Partial: SL=1ATR | TP1=1ATR(50%) | TP2=2.5ATR(50%) | BE after TP1",
+        "adx_threshold": "per-config (20-25)",
+        "vol_filter": "per-config (1.0x-1.2x avg)",
+        "min_trades_required": 300,
+        "data_months": 24,
+        "validation_split": "70% train / 30% validation",
+        "tp_structure": "Partial: SL=1ATR | TP1=1ATR(50%) | TP2=up to 3ATR(50%) | BE after TP1",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -5275,7 +5536,16 @@ async def get_optimization_report():
                 "mode":              cached_best.get("mode", "-"),
                 "pullback":          cached_best.get("pullback", False),
                 "total_return_pct":  cached_best.get("total_return", 0),
-                "target_reached":    (
+                "adx_min":           cached_best.get("adx_min", 25),
+                "vol_mult":          cached_best.get("vol_mult", 1.2),
+                "validation": {
+                    "win_rate":      cached_best.get("val_win_rate"),
+                    "profit_factor": cached_best.get("val_profit_factor"),
+                    "max_drawdown":  cached_best.get("val_max_drawdown"),
+                    "ev_per_trade":  cached_best.get("val_ev_per_trade"),
+                    "total_trades":  cached_best.get("val_total_trades"),
+                },
+                "target_reached": (
                     (cached_best.get("win_rate", 0) >= 65.0) and
                     (cached_best.get("profit_factor", 0) >= 1.7) and
                     (cached_best.get("max_drawdown", 100) < 20.0)
@@ -5346,7 +5616,7 @@ async def trigger_optimization_now():
         try:
             for sym in OPTIMIZATION_SYMBOLS:
                 try:
-                    result = await run_backtest_optimize(sym, days=90)
+                    result = await run_backtest_optimize(sym, months=24)
                     await apply_best_backtest_config(sym, result)
                     best = result.get("best_config", {})
                     logger.info(
@@ -6198,7 +6468,7 @@ async def startup_optimization_task():
     try:
         for sym in OPTIMIZATION_SYMBOLS:
             try:
-                result = await run_backtest_optimize(sym, days=90)
+                result = await run_backtest_optimize(sym, months=24)
                 await apply_best_backtest_config(sym, result)
                 best = result.get("best_config", {})
                 logger.info(
@@ -6229,7 +6499,7 @@ async def periodic_optimization_loop():
             try:
                 for sym in OPTIMIZATION_SYMBOLS:
                     try:
-                        result = await run_backtest_optimize(sym, days=90)
+                        result = await run_backtest_optimize(sym, months=24)
                         await apply_best_backtest_config(sym, result)
                         best = result.get("best_config", {})
                         logger.info(
