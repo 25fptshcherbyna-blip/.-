@@ -5730,18 +5730,19 @@ async def get_optimization_report():
                     "max_drawdown":     r.get("max_drawdown", 0),
                     "ev_per_trade":     r.get("ev_per_trade", 0),
                     "total_trades":     r.get("total_trades", 0),
+                    "total_pl":         r.get("total_pnl", 0),
                     "best_config_name": "Default Partial (SL=1 TP1=1 TP2=2.5)",
                     "sl_mult": 1.0, "tp_mult": 2.5, "sig_threshold": 4.0,
                     "mode": "partial", "pullback": False, "total_return_pct": r.get("total_return_pct", 0),
+                    "filter_type": "relaxed", "mtf": False, "adx_min": 25, "vol_mult": 1.2,
                     "target_reached": (
                         (r.get("win_rate", 0) >= 65.0) and
                         (r.get("profit_factor", 0) >= 1.7) and
                         (r.get("max_drawdown", 100) < 20.0)
                     ),
                     "source": "live_backtest",
-                    "validation": {},
-                    "adx_min": 25,
-                    "vol_mult": 1.2,
+                    "validation": {"total_pl": 0},
+                    "group_bests": {"relaxed": None, "strict": None, "mtf": None},
                 }
             except Exception as e:
                 sym_data = {"error": str(e)}
