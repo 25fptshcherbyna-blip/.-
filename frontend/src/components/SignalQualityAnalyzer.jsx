@@ -64,6 +64,14 @@ function GroupCard({ title, data, colorKey = "standard" }) {
           <span className="text-[#555]">Avg T </span>
           <span className="font-mono font-bold text-[#A1A1AA]">{data.avg_trades}</span>
         </div>
+        {data.avg_total_pl != null && (
+          <div className="col-span-2">
+            <span className="text-[#555]">Avg P/L </span>
+            <span className={cn("font-mono font-bold", (data.avg_total_pl ?? 0) >= 0 ? "text-[#00FF94]" : "text-[#FF0055]")}>
+              {(data.avg_total_pl ?? 0) >= 0 ? "+" : ""}${(data.avg_total_pl ?? 0).toFixed(0)}
+            </span>
+          </div>
+        )}
       </div>
       {data.best_config && (
         <div className="mt-2 pt-2 border-t border-[#27272a]">
@@ -232,7 +240,7 @@ export function SignalQualityAnalyzer({ compact = false }) {
           <div className="border border-[#27272a] bg-[#0a0a0a]">
             <div className="flex items-center justify-between px-3 py-2 border-b border-[#27272a]">
               <span className="text-[11px] font-mono font-bold text-[#A1A1AA]">
-                Top 10 Configs by Validation WR
+                Top 10 Configs by Validation WR (P/L shown)
               </span>
               <TrendingUp className="h-3 w-3 text-[#555]" />
             </div>
@@ -240,7 +248,7 @@ export function SignalQualityAnalyzer({ compact = false }) {
               <table className="w-full text-[10px] font-mono">
                 <thead>
                   <tr className="border-b border-[#1c1c1e]">
-                    {["#", "Config", "Filter", "Tr.WR", "Val.WR", "PF", "T", "Mode"].map(h => (
+                    {["#", "Config", "Filter", "Tr.WR", "Val.WR", "PF", "P/L", "T", "Mode"].map(h => (
                       <th key={h} className="px-2 py-1.5 text-left text-[#555] font-normal">{h}</th>
                     ))}
                   </tr>
@@ -249,7 +257,9 @@ export function SignalQualityAnalyzer({ compact = false }) {
                   {data.top10_by_val_wr.map((r, i) => {
                     const col = FILTER_COLORS[r.filter_type] || FILTER_COLORS.standard;
                     const vWR = r.val_win_rate ?? 0;
+                    const tPL = r.total_pl ?? 0;
                     const vWRColor = vWR >= 55 ? "#00FF94" : vWR >= 48 ? "#FFD600" : "#FF0055";
+                    const plColor = tPL >= 0 ? "#00FF94" : "#FF0055";
                     return (
                       <tr
                         key={i}
@@ -257,7 +267,7 @@ export function SignalQualityAnalyzer({ compact = false }) {
                         className="border-b border-[#1c1c1e] hover:bg-[#111]"
                       >
                         <td className="px-2 py-1.5 text-[#555]">{i + 1}</td>
-                        <td className="px-2 py-1.5 text-white max-w-[160px] truncate" title={r.config_name}>
+                        <td className="px-2 py-1.5 text-white max-w-[140px] truncate" title={r.config_name}>
                           {r.config_name}
                         </td>
                         <td className="px-2 py-1.5">
@@ -271,6 +281,9 @@ export function SignalQualityAnalyzer({ compact = false }) {
                         </td>
                         <td className={cn("px-2 py-1.5", (r.profit_factor ?? 0) >= 1.7 ? "text-[#00FF94]" : (r.profit_factor ?? 0) >= 1.0 ? "text-[#FFD600]" : "text-[#FF0055]")}>
                           {(r.profit_factor ?? 0).toFixed(2)}
+                        </td>
+                        <td className="px-2 py-1.5 font-bold" style={{ color: plColor }}>
+                          {tPL >= 0 ? "+" : ""}${Math.abs(tPL).toFixed(0)}
                         </td>
                         <td className="px-2 py-1.5 text-[#A1A1AA]">{r.total_trades}</td>
                         <td className="px-2 py-1.5">

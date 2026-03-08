@@ -42,6 +42,7 @@ function SymbolCard({ sym, data, loading }) {
   const pf  = data.profit_factor ?? 0;
   const dd  = data.max_drawdown  ?? 0;
   const ev  = data.ev_per_trade  ?? 0;
+  const pl  = data.total_pl ?? 0;
   const val = data.validation ?? {};
   const targetReached = data.target_reached;
 
@@ -81,7 +82,7 @@ function SymbolCard({ sym, data, loading }) {
 
       {/* Training metrics */}
       <p className="text-[10px] text-[#555] mb-1.5 font-mono">TRAINING (70%)</p>
-      <div className="grid grid-cols-4 gap-2 mb-3">
+      <div className="grid grid-cols-5 gap-2 mb-3">
         <div>
           <p className="text-[10px] text-[#A1A1AA] mb-0.5">WIN RATE</p>
           <p className="text-xl font-mono font-bold" style={{ color: wrColor }}>{wr.toFixed(1)}%</p>
@@ -100,13 +101,19 @@ function SymbolCard({ sym, data, loading }) {
             ${ev.toFixed(2)}
           </p>
         </div>
+        <div>
+          <p className="text-[10px] text-[#A1A1AA] mb-0.5">TOTAL P/L</p>
+          <p className={cn("text-xl font-mono font-bold", pl >= 0 ? "text-[#00FF94]" : "text-[#FF0055]")}>
+            {pl >= 0 ? "+" : ""}${Math.abs(pl).toFixed(0)}
+          </p>
+        </div>
       </div>
 
       {/* Validation metrics */}
       {val.win_rate != null && (
         <>
           <p className="text-[10px] text-[#555] mb-1.5 font-mono">VALIDATION (30%)</p>
-          <div className="grid grid-cols-4 gap-2 mb-3 opacity-90">
+          <div className="grid grid-cols-5 gap-2 mb-3 opacity-90">
             <div>
               <p className="text-[10px] text-[#A1A1AA] mb-0.5">WIN RATE</p>
               <p className="text-lg font-mono font-bold" style={{ color: valWrColor }}>
@@ -128,6 +135,12 @@ function SymbolCard({ sym, data, loading }) {
             <div>
               <p className="text-[10px] text-[#A1A1AA] mb-0.5">TRADES</p>
               <p className="text-lg font-mono font-bold text-[#A1A1AA]">{val.total_trades ?? "—"}</p>
+            </div>
+            <div>
+              <p className="text-[10px] text-[#A1A1AA] mb-0.5">TOTAL P/L</p>
+              <p className={cn("text-lg font-mono font-bold", (val.total_pl ?? 0) >= 0 ? "text-[#00FF94]" : "text-[#FF0055]")}>
+                {(val.total_pl ?? 0) >= 0 ? "+" : ""}${Math.abs(val.total_pl ?? 0).toFixed(0)}
+              </p>
             </div>
           </div>
         </>
@@ -169,7 +182,7 @@ function SymbolCard({ sym, data, loading }) {
       {/* Filter Tier Best Configs */}
       {data.group_bests && Object.values(data.group_bests).some(Boolean) && (
         <div className="mb-3">
-          <p className="text-[10px] text-[#555] mb-1.5 font-mono">BEST PER FILTER TIER (val WR)</p>
+          <p className="text-[10px] text-[#555] mb-1.5 font-mono">BEST PER FILTER TIER (by P/L)</p>
           <div className="space-y-1">
             {[
               { key: "relaxed",  label: "RELAXED",    color: "#007AFF" },
@@ -179,20 +192,25 @@ function SymbolCard({ sym, data, loading }) {
               const g = data.group_bests?.[key];
               if (!g) return null;
               const gWR = g.val_win_rate ?? 0;
+              const gPL = g.total_pl ?? 0;
               const gColor = gWR >= WR_TARGET ? "#00FF94" : gWR >= 50 ? "#FFD600" : "#FF0055";
+              const plColor = gPL >= 0 ? "#00FF94" : "#FF0055";
               return (
                 <div key={key} className="flex items-center justify-between px-2 py-1 bg-[#121212] border border-[#1c1c1e]">
                   <div className="flex items-center gap-2">
                     <span className="text-[9px] font-mono px-1 py-0.5 border" style={{ color, borderColor: color }}>
                       {label}
                     </span>
-                    <span className="text-[10px] text-[#555] truncate max-w-[120px]" title={g.config_name}>
+                    <span className="text-[10px] text-[#555] truncate max-w-[100px]" title={g.config_name}>
                       {g.config_name}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-[10px] font-mono shrink-0">
                     <span className="text-[#555]">T{g.total_trades}</span>
-                    <span style={{ color: gColor }} className="font-bold">V:{gWR.toFixed(1)}%</span>
+                    <span style={{ color: gColor }}>V:{gWR.toFixed(1)}%</span>
+                    <span style={{ color: plColor }} className="font-bold">
+                      {gPL >= 0 ? "+" : ""}${Math.abs(gPL).toFixed(0)}
+                    </span>
                   </div>
                 </div>
               );
@@ -205,14 +223,18 @@ function SymbolCard({ sym, data, loading }) {
           <MetricRow label="Validation Trades" value={val.total_trades} suffix="" />
           <MetricRow label="Val EV/Trade" value={val.ev_per_trade} suffix="" />
           <MetricRow label="Total Return (train)" value={data.total_return_pct} suffix="%" />
+          <MetricRow label="Train Total P/L" value={data.total_pl} suffix="" />
+          <MetricRow label="Val Total P/L" value={val.total_pl} suffix="" />
           <MetricRow label="Strong Configs Found" value={data.strong_configs_count} suffix="" />
           {data.top_3_configs?.length > 0 && (
             <div className="mt-2 pt-2 border-t border-[#1c1c1e]">
               <p className="text-[10px] text-[#A1A1AA] mb-2">TOP STRONG CONFIGS</p>
               {data.top_3_configs.map((c, i) => (
                 <div key={i} className="flex justify-between text-[10px] py-1 border-b border-[#1c1c1e] last:border-0">
-                  <span className="text-[#A1A1AA] truncate max-w-[160px]">{c.config_name}</span>
-                  <span className="text-[#00FF94] font-mono">WR {c.win_rate?.toFixed(0)}% | PF {c.profit_factor?.toFixed(2)}</span>
+                  <span className="text-[#A1A1AA] truncate max-w-[140px]">{c.config_name}</span>
+                  <span className="text-[#00FF94] font-mono">
+                    WR {c.win_rate?.toFixed(0)}% | PF {c.profit_factor?.toFixed(2)} | P/L ${(c.total_pl ?? 0).toFixed(0)}
+                  </span>
                 </div>
               ))}
             </div>
@@ -222,7 +244,7 @@ function SymbolCard({ sym, data, loading }) {
 
       {/* Trades count */}
       <div className="flex justify-between mt-2 text-[10px] text-[#555]">
-        <span>{data.total_trades} train trades (24mo data, min 250+)</span>
+        <span>{data.total_trades} train trades (24mo data, min 250+/150 MTF)</span>
         {data.source === "cache" && <span className="text-[#007AFF]">from optimizer</span>}
       </div>
     </div>
@@ -331,7 +353,7 @@ export default function OptimizationReport({ compact = false }) {
           </div>
           {report.data_months && (
             <div className="flex items-center gap-1.5 text-xs text-[#007AFF]">
-              <span>{report.data_months}mo data | Min {report.min_trades_required}+ trades | {report.validation_split}</span>
+              <span>{report.data_months}mo data | Min {report.min_trades_required}+ trades (150 MTF) | {report.validation_split}</span>
             </div>
           )}
           {report.run_count > 0 && (

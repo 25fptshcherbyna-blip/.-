@@ -3800,14 +3800,15 @@ def _build_backtest_configs() -> List[Dict]:
     ]
 
     # ── Partial TP configs (TP1 = SL×1 ATR, TP2 = tp×ATR) ──────────────────
+    # V4: Granular TP grid (1.5, 2.0, 2.5, 3.0, 3.5 ATR) for P/L maximization
     partial_pairs = [
-        (0.8, 2.0), (0.8, 2.5), (0.8, 3.0),
-        (1.0, 2.0), (1.0, 2.5), (1.0, 3.0),
-        (1.2, 2.5), (1.2, 3.0),
-        (1.5, 2.5), (1.5, 3.0),
-        (1.8, 3.0),
-        (2.0, 3.0),
-        (2.2, 3.0),
+        (0.8, 1.5), (0.8, 2.0), (0.8, 2.5), (0.8, 3.0), (0.8, 3.5),
+        (1.0, 1.5), (1.0, 2.0), (1.0, 2.5), (1.0, 3.0), (1.0, 3.5),
+        (1.2, 1.5), (1.2, 2.5), (1.2, 3.0), (1.2, 3.5),
+        (1.5, 2.0), (1.5, 2.5), (1.5, 3.0), (1.5, 3.5),
+        (1.8, 2.5), (1.8, 3.0), (1.8, 3.5),
+        (2.0, 3.0), (2.0, 3.5),
+        (2.2, 3.0), (2.2, 3.5),
     ]
     for sl, tp in partial_pairs:
         for sig in [3.0, 3.5, 4.0]:
@@ -3857,11 +3858,12 @@ def _build_backtest_configs() -> List[Dict]:
                 })
 
     # ── MTF Strict configs (ADX≥25 + vol≥1.2× + 4h trend alignment) ─────────
+    # V4: Expanded with granular TP grid, lower threshold allows more to qualify
     mtf_partial = [
-        (1.0, 2.5), (1.0, 3.0),
-        (1.2, 2.5), (1.2, 3.0),
-        (1.5, 3.0),
-        (1.8, 3.0),
+        (1.0, 1.5), (1.0, 2.0), (1.0, 2.5), (1.0, 3.0), (1.0, 3.5),
+        (1.2, 1.5), (1.2, 2.0), (1.2, 2.5), (1.2, 3.0), (1.2, 3.5),
+        (1.5, 2.0), (1.5, 2.5), (1.5, 3.0), (1.5, 3.5),
+        (1.8, 2.5), (1.8, 3.0), (1.8, 3.5),
     ]
     for sl, tp in mtf_partial:
         for sig in [3.5, 4.0]:
@@ -3975,14 +3977,15 @@ optimization_cache: Dict = {
 
 async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     """
-    Walk-Forward Backtesting Optimizer V3:
+    Walk-Forward Backtesting Optimizer V4 (P/L-Focused):
     - 24 months of 1h data (paginated fetch)
     - Vectorized indicator precomputation (O(n))
     - 70% training / 30% validation split
-    - Min 250 training trades (allows strict configs through)
+    - Min 250 training trades (relaxed/strict) | 150 for mtf_strict
     - MTF 4h trend alignment for mtf_strict configs
     - Signal enhancements: momentum + ATR expansion
     - Groups results by filter_type: relaxed / strict / mtf_strict
+    - V4: Primary selection = max total P/L | Win Rate >= 50% stability gate
     """
     # 1. Fetch 1h historical data (paginated)
     candles_1h = await fetch_binance_klines_paginated(symbol, "1h", months)
@@ -3993,7 +3996,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     # 2. Walk-forward split: 70% training, 30% validation
     split_idx = int(n * 0.70)
     logger.info(
-        f"[OPTIMIZE-V3] {symbol}: {n} candles ({months}mo) | "
+        f"[OPTIMIZE-V4] {symbol}: {n} candles ({months}mo) | "
         f"train={split_idx} val={n - split_idx} | configs={len(BACKTEST_CONFIGS)}"
     )
 
@@ -4022,9 +4025,9 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
                             "bearish": cl4h < e20 < e50 and (e200 is None or cl4h < e200),
                         }
             aligned = sum(1 for x in mtf_trend_1h if x is not None)
-            logger.info(f"[OPTIMIZE-V3] {symbol}: 4h MTF built ({len(candles_4h)} candles, {aligned}/{n} aligned)")
+            logger.info(f"[OPTIMIZE-V4] {symbol}: 4h MTF built ({len(candles_4h)} candles, {aligned}/{n} aligned)")
     except Exception as e:
-        logger.warning(f"[OPTIMIZE-V3] {symbol}: 4h MTF fetch failed ({e}) — MTF configs will be skipped")
+        logger.warning(f"[OPTIMIZE-V4] {symbol}: 4h MTF fetch failed ({e}) — MTF configs will be skipped")
 
     def _score(wr, pf, ev, dd):
         dd_sc   = max(0.0, 100.0 - dd * 5.0)
@@ -4055,7 +4058,8 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
             if "error" in train_r:
                 continue
             train_trades = train_r.get("total_trades", 0)
-            if train_trades < 250:
+            min_t = 150 if use_mtf else 250  # V4: MTF configs use lower threshold (150)
+            if train_trades < min_t:
                 continue  # Statistically insufficient — discard
 
             # ── Validation backtest (last 30%) ───────────────────────────────
@@ -4076,10 +4080,12 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
             train_pf = float(min(train_r["profit_factor"], 5.0))
             train_ev = float(train_r.get("ev_per_trade", 0))
             train_dd = float(train_r["max_drawdown"])
+            train_pl = float(train_r.get("total_pnl", 0))              # V4: P/L
             val_wr   = float(val_r.get("win_rate", 0))                  if val_trades > 0 else 0.0
             val_pf   = float(min(val_r.get("profit_factor", 0), 5.0)) if val_trades > 0 else 0.0
             val_ev   = float(val_r.get("ev_per_trade", 0))             if val_trades > 0 else 0.0
             val_dd   = float(val_r.get("max_drawdown", 100))           if val_trades > 0 else 100.0
+            val_pl   = float(val_r.get("total_pnl", 0))               if val_trades > 0 else 0.0  # V4
 
             train_sc = _score(train_wr, train_pf, train_ev, train_dd)
             val_sc   = _score(val_wr,   val_pf,   val_ev,   val_dd) if val_trades >= 50 else 0.0
@@ -4110,12 +4116,14 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
                 "max_drawdown":      train_dd,
                 "ev_per_trade":      train_ev,
                 "sharpe":            float(train_r.get("sharpe_ratio", 0)),
+                "total_pl":          round(train_pl, 2),           # V4: total P/L ($)
                 # Validation metrics
                 "val_win_rate":      val_wr,
                 "val_profit_factor": val_pf,
                 "val_total_trades":  int(val_trades),
                 "val_max_drawdown":  val_dd,
                 "val_ev_per_trade":  val_ev,
+                "val_total_pl":      round(val_pl, 2),             # V4: val P/L ($)
                 # Scores
                 "opt_score":         round(float(combined), 2),
                 "train_score":       round(float(train_sc), 2),
@@ -4123,25 +4131,27 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
                 "is_strong":         is_strong,
             })
         except Exception as e:
-            logger.error(f"[OPTIMIZE-V3] Config error [{cfg['name']}] {symbol}: {e}")
+            logger.error(f"[OPTIMIZE-V4] Config error [{cfg['name']}] {symbol}: {e}")
 
     if not results:
         return {
-            "error": "No configs passed the 250-trade minimum filter",
+            "error": "No configs passed the minimum trade filter",
             "symbol": symbol,
             "hint": "Increase dataset size or relax entry filters",
         }
 
-    results.sort(key=lambda x: x["opt_score"], reverse=True)
-    best = results[0]
+    # V4: Primary ranking = total P/L; WR >= 50% acts as stability gate
+    results.sort(key=lambda x: x["total_pl"], reverse=True)
+    qualified = [r for r in results if r["win_rate"] >= 50.0]
+    chosen = qualified[0] if qualified else results[0]
     strong = [r for r in results if r["is_strong"]]
-    best_strong = strong[0] if strong else None
-    chosen = best_strong if best_strong else best
 
     # ── Group by filter type ──────────────────────────────────────────────────
     def _best_in_group(ft: str):
         group = [r for r in results if r["filter_type"] == ft]
-        return max(group, key=lambda x: x["opt_score"]) if group else None
+        qual = [r for r in group if r["win_rate"] >= 50.0]
+        pool = qual if qual else group  # fall back to full group if none qualify
+        return max(pool, key=lambda x: x["total_pl"]) if pool else None
 
     relaxed_best  = _best_in_group("relaxed")
     strict_best   = _best_in_group("strict")
@@ -4158,10 +4168,10 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     }
 
     logger.info(
-        f"[OPTIMIZE-V3] {symbol}: chosen={chosen['config_name']} ({chosen['filter_type']}) | "
-        f"Train WR={chosen['win_rate']:.1f}% PF={chosen['profit_factor']:.2f} T={chosen['total_trades']} | "
-        f"Val WR={chosen['val_win_rate']:.1f}% PF={chosen['val_profit_factor']:.2f} T={chosen['val_total_trades']} | "
-        f"Score={chosen['opt_score']:.1f} | Strong={len(strong)}"
+        f"[OPTIMIZE-V4] {symbol}: chosen={chosen['config_name']} ({chosen['filter_type']}) | "
+        f"Train WR={chosen['win_rate']:.1f}% PF={chosen['profit_factor']:.2f} T={chosen['total_trades']} P/L=${chosen['total_pl']:.2f} | "
+        f"Val WR={chosen['val_win_rate']:.1f}% PF={chosen['val_profit_factor']:.2f} T={chosen['val_total_trades']} P/L=${chosen['val_total_pl']:.2f} | "
+        f"Strong={len(strong)}"
     )
 
     counts = {ft: sum(1 for r in results if r["filter_type"] == ft)
@@ -4170,7 +4180,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     return {
         "symbol":          symbol,
         "best_config":     chosen,
-        "best_by_score":   best,
+        "best_by_pl":      chosen,
         "strong_configs":  strong[:5],
         "all_results":     results,
         "configs_tested":  len(results),
@@ -4182,7 +4192,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
         "train_candles":   split_idx,
         "val_candles":     n - split_idx,
         "data_months":     months,
-        "min_trades_req":  250,
+        "min_trades_req":  "250 (relaxed/strict) | 150 (mtf_strict)",
         "win_rate_target": 65.0,
         "strong_criteria": {"min_train_wr": 55, "min_val_wr": 50, "min_pf": 1.7, "max_dd": 20},
         "target_reached":  chosen["win_rate"] >= 65.0 and chosen["profit_factor"] >= 1.7,
@@ -5637,6 +5647,8 @@ async def get_optimization_report():
             "tp_mult":       g.get("tp_mult", "-"),
             "sig_threshold": g.get("sig_threshold", "-"),
             "mode":          g.get("mode", "-"),
+            "total_pl":      g.get("total_pl", 0),
+            "val_total_pl":  g.get("val_total_pl", 0),
         }
     """
     Comprehensive optimization report for BTC and ETH.
@@ -5659,7 +5671,7 @@ async def get_optimization_report():
         "validation_split": "70% train / 30% validation",
         "filter_tiers": ["relaxed (ADX≥20, vol≥1.0×)", "strict (ADX≥25, vol≥1.2×)", "mtf_strict (+4h alignment)"],
         "signal_enhancements": ["Price Momentum (3-candle)", "ATR Expansion", "MTF 4h trend"],
-        "tp_structure": "Partial: SL=1ATR | TP1=1ATR(50%) | TP2=up to 3ATR(50%) | BE after TP1",
+        "tp_structure": "Partial: SL=1ATR | TP1=1ATR(50%) | TP2=1.5–3.5ATR(50%) | BE after TP1",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -5682,6 +5694,7 @@ async def get_optimization_report():
                 "mode":              cached_best.get("mode", "-"),
                 "pullback":          cached_best.get("pullback", False),
                 "total_return_pct":  cached_best.get("total_return", 0),
+                "total_pl":          cached_best.get("total_pl", 0),
                 "adx_min":           cached_best.get("adx_min", 25),
                 "vol_mult":          cached_best.get("vol_mult", 1.2),
                 "filter_type":       cached_best.get("filter_type", "standard"),
@@ -5692,6 +5705,7 @@ async def get_optimization_report():
                     "max_drawdown":  cached_best.get("val_max_drawdown"),
                     "ev_per_trade":  cached_best.get("val_ev_per_trade"),
                     "total_trades":  cached_best.get("val_total_trades"),
+                    "total_pl":      cached_best.get("val_total_pl", 0),
                 },
                 "group_bests": {
                     "relaxed": _fmt_group(group_bests.get("relaxed")),
@@ -5824,7 +5838,10 @@ async def get_signal_quality(symbol: str):
         pfs      = [r["profit_factor"] for r in group]
         trades   = [r["total_trades"] for r in group]
         val_trd  = [r.get("val_total_trades", 0) for r in group]
-        best     = max(group, key=lambda x: x.get("val_win_rate", 0))
+        total_pls = [r.get("total_pl", 0) for r in group]
+        best     = max(group, key=lambda x: x.get("total_pl", 0) if x.get("win_rate", 0) >= 50 else -999999)
+        if best.get("win_rate", 0) < 50:
+            best = max(group, key=lambda x: x.get("val_win_rate", 0))
         return {
             "count":          len(group),
             "avg_train_wr":   round(sum(wrs) / len(wrs), 1),
@@ -5833,6 +5850,8 @@ async def get_signal_quality(symbol: str):
             "avg_trades":     round(sum(trades) / len(trades)),
             "avg_val_trades": round(sum(val_trd) / len(val_trd)),
             "best_val_wr":    round(max(val_wrs), 1),
+            "avg_total_pl":   round(sum(total_pls) / len(total_pls), 2),
+            "best_total_pl":  round(max(total_pls), 2),
             "best_config":    best.get("config_name", "-"),
             "best_sl":        best.get("sl_mult"),
             "best_tp":        best.get("tp_mult"),
@@ -5866,7 +5885,8 @@ async def get_signal_quality(symbol: str):
              if k in ["config_name", "filter_type", "win_rate", "val_win_rate",
                       "profit_factor", "val_profit_factor", "total_trades",
                       "val_total_trades", "max_drawdown", "ev_per_trade",
-                      "sl_mult", "tp_mult", "sig_threshold", "mode", "mtf", "opt_score"]}
+                      "sl_mult", "tp_mult", "sig_threshold", "mode", "mtf",
+                      "opt_score", "total_pl", "val_total_pl"]}
             for r in top10
         ],
         "timestamp": datetime.now(timezone.utc).isoformat(),
