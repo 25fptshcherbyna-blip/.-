@@ -25,12 +25,12 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 export default function Backtest() {
   const [symbol, setSymbol] = useState("BTCUSDT");
-  const [days, setDays] = useState(60);
+  const [days, setDays] = useState(90);
   const [confidence, setConfidence] = useState(6);
   const [mode, setMode] = useState("partial");
   const [slMult, setSlMult] = useState(1.0);
   const [tpMult, setTpMult] = useState(2.5);
-  const [sigThreshold, setSigThreshold] = useState(4.0);
+  const [sigThreshold, setSigThreshold] = useState(3.0);
   const [pullback, setPullback] = useState(false);
   const [loading, setLoading] = useState(false);
   const [optimizing, setOptimizing] = useState(false);
@@ -163,7 +163,7 @@ export default function Backtest() {
             <label className="text-xs text-[#A1A1AA] uppercase mb-2 block">
               Signal Threshold: {sigThreshold}
             </label>
-            <Slider value={[sigThreshold]} onValueChange={(v) => setSigThreshold(v[0])} min={2.0} max={6.0} step={0.5} className="mt-4" />
+            <Slider value={[sigThreshold]} onValueChange={(v) => setSigThreshold(v[0])} min={2.0} max={6.0} step={0.1} className="mt-4" />
           </div>
 
           <div className="flex items-center gap-3">
@@ -220,7 +220,7 @@ export default function Backtest() {
         <div className="mt-4 p-3 bg-[#121212] border border-[#27272a]">
           <p className="text-xs text-[#A1A1AA]">
             <strong className="text-white">Note:</strong> Backtest simulates realistic execution with slippage (0.02% - 0.1%). 
-            Initial balance: $10,000 | Risk per trade: 1% | Position sizing based on ATR stop-loss distance.
+            Initial balance: $1,000 | Risk per trade: 1% | Position sizing based on ATR stop-loss distance.
           </p>
         </div>
       </div>

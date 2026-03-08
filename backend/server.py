@@ -108,7 +108,7 @@ RISK_CONFIG = {
     "max_daily_loss": 0.05,           # 5% of balance
     "max_portfolio_drawdown": 0.15,   # 15% max drawdown
     "max_open_trades": 3,             # Max concurrent trades
-    "default_balance": 10000,         # Default $10,000 USDT
+    "default_balance": 1000,           # Small-account base: $1,000 USDT
     "min_confidence_to_trade": 6.0,   # Minimum confidence score (out of 10)
     "slippage_min": 0.0002,           # 0.02% min slippage
     "slippage_max": 0.001,            # 0.1% max slippage
@@ -3700,6 +3700,7 @@ def precompute_indicators_vectorized(candles: List[Dict]) -> Dict:
     Returns a dict of lists (one value per candle index); NaN → None.
     """
     closes  = pd.Series([c["close"]  for c in candles], dtype=float)
+    opens   = pd.Series([c["open"]   for c in candles], dtype=float)
     highs   = pd.Series([c["high"]   for c in candles], dtype=float)
     lows    = pd.Series([c["low"]    for c in candles], dtype=float)
     volumes = pd.Series([c["volume"] for c in candles], dtype=float)
@@ -3768,6 +3769,7 @@ def precompute_indicators_vectorized(candles: List[Dict]) -> Dict:
 
     return {
         "closes":  closes.tolist(),
+        "opens":   opens.tolist(),
         "highs":   highs.tolist(),
         "lows":    lows.tolist(),
         "volumes": volumes.tolist(),
@@ -3784,13 +3786,13 @@ def precompute_indicators_vectorized(candles: List[Dict]) -> Dict:
 
 def _build_backtest_configs() -> List[Dict]:
     """
-    Generate ~290 backtest configurations covering three filter tiers:
+    Generate ~530 backtest configurations covering three filter tiers:
     - relaxed    : ADX>=20, vol>=1.0x  → more trades, lower selectivity
     - strict     : ADX>=25, vol>=1.2x  → fewer trades, higher selectivity
     - mtf_strict : strict + 4h trend alignment confirmation
 
-    SL ATR: 0.8–2.2  |  TP ATR: up to 3.0  |  Signal: 3.0 / 3.5 / 4.0
-    Partial TP and full TP modes  |  Selected pullback variants
+    SL ATR: 0.8–2.2  |  TP ATR: 1.5–3.5  |  Signal: 2.5 / 2.8 / 3.0 / 3.5 / 4.0
+    Partial TP focus (V4 P/L-first)  |  MTF preferred when WR≥52%
     """
     cfgs = []
     # (adx_min, vol_mult, filter_type)
@@ -3811,7 +3813,7 @@ def _build_backtest_configs() -> List[Dict]:
         (2.2, 3.0), (2.2, 3.5),
     ]
     for sl, tp in partial_pairs:
-        for sig in [3.0, 3.5, 4.0]:
+        for sig in [2.5, 2.8, 3.0, 3.5, 4.0]:  # V4.1: granular threshold grid
             for adx_min, vol_mult, ftype in FILTER_COMBOS:
                 tag = f"adx{adx_min}_v{vol_mult}"
                 cfgs.append({
@@ -3846,7 +3848,7 @@ def _build_backtest_configs() -> List[Dict]:
         (2.2, 2.0), (2.2, 2.5), (2.2, 3.0),
     ]
     for sl, tp in full_pairs:
-        for sig in [3.0, 3.5, 4.0]:
+        for sig in [2.5, 2.8, 3.0, 3.5, 4.0]:  # V4.1: expanded threshold grid
             for adx_min, vol_mult, ftype in FILTER_COMBOS:
                 tag = f"adx{adx_min}_v{vol_mult}"
                 cfgs.append({
@@ -3866,7 +3868,7 @@ def _build_backtest_configs() -> List[Dict]:
         (1.8, 2.5), (1.8, 3.0), (1.8, 3.5),
     ]
     for sl, tp in mtf_partial:
-        for sig in [3.5, 4.0]:
+        for sig in [2.5, 2.8, 3.0, 3.5, 4.0]:  # V4.1: full threshold grid for MTF
             cfgs.append({
                 "name": f"MTF_Partial_SL{sl}_TP{tp}_sig{sig}_adx25_v1.2",
                 "tp": tp, "sl": sl, "sig": sig, "pullback": False,
@@ -3881,7 +3883,7 @@ def _build_backtest_configs() -> List[Dict]:
         (1.5, 2.0), (1.5, 2.5), (1.5, 3.0),
     ]
     for sl, tp in mtf_full:
-        for sig in [3.5, 4.0]:
+        for sig in [2.5, 2.8, 3.0, 3.5, 4.0]:  # V4.1: full threshold grid for MTF full
             cfgs.append({
                 "name": f"MTF_Full_SL{sl}_TP{tp}_sig{sig}_adx25_v1.2",
                 "tp": tp, "sl": sl, "sig": sig, "pullback": False,
@@ -3894,7 +3896,7 @@ def _build_backtest_configs() -> List[Dict]:
 
 
 BACKTEST_CONFIGS = _build_backtest_configs()
-# Total configs: ~284 (base + pullback + mtf)
+# Total configs: ~677 (partial 250 + full 280 + pullback 12 + mtf 135) × signal thresholds 2.5/2.8/3.0/3.5/4.0
 
 BACKTEST_CONFIGS_LEGACY = [
     # ── Partial TP – PRIMARY FOCUS (TP1=SL×1 ATR, TP2=tp×ATR) ──
@@ -3975,17 +3977,17 @@ optimization_cache: Dict = {
     "run_count": 0,       # number of optimization runs completed
 }
 
-async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
+async def run_backtest_optimize(symbol: str, months: int = 3) -> Dict:
     """
-    Walk-Forward Backtesting Optimizer V4 (P/L-Focused):
-    - 24 months of 1h data (paginated fetch)
+    Walk-Forward Backtesting Optimizer V4.1 (90-day window, P/L-Focused):
+    - 90 days of 1H data (~2160 candles, matching platform backtest window)
     - Vectorized indicator precomputation (O(n))
-    - 70% training / 30% validation split
-    - Min 250 training trades (relaxed/strict) | 150 for mtf_strict
+    - 70% training / 30% validation split (~63 / ~27 days)
+    - Min trades: 20 (relaxed/strict) | 10 (mtf_strict)
     - MTF 4h trend alignment for mtf_strict configs
-    - Signal enhancements: momentum + ATR expansion
+    - Signal quality: BB expansion, EMA slope gate, candle body, MACD accel
     - Groups results by filter_type: relaxed / strict / mtf_strict
-    - V4: Primary selection = max total P/L | Win Rate >= 50% stability gate
+    - V4.1: Primary selection = max total P/L | WR >= 50% stability gate | MTF-first preference
     """
     # 1. Fetch 1h historical data (paginated)
     candles_1h = await fetch_binance_klines_paginated(symbol, "1h", months)
@@ -3996,7 +3998,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     # 2. Walk-forward split: 70% training, 30% validation
     split_idx = int(n * 0.70)
     logger.info(
-        f"[OPTIMIZE-V4] {symbol}: {n} candles ({months}mo) | "
+        f"[OPTIMIZE-V4.1] {symbol}: {n} candles ({months}mo/90d) | "
         f"train={split_idx} val={n - split_idx} | configs={len(BACKTEST_CONFIGS)}"
     )
 
@@ -4006,7 +4008,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     # 4. Fetch 4h data + build MTF trend array (for mtf_strict configs)
     mtf_trend_1h: List = [None] * n
     try:
-        candles_4h = await fetch_binance_klines_paginated(symbol, "4h", months)
+        candles_4h = await fetch_binance_klines_paginated(symbol, "4h", months=1)  # 90d window needs ~3mo 4h
         if len(candles_4h) >= 50:
             pre_4h = precompute_indicators_vectorized(candles_4h)
             ts_to_4h = {c["time"]: idx for idx, c in enumerate(candles_4h)}
@@ -4025,9 +4027,9 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
                             "bearish": cl4h < e20 < e50 and (e200 is None or cl4h < e200),
                         }
             aligned = sum(1 for x in mtf_trend_1h if x is not None)
-            logger.info(f"[OPTIMIZE-V4] {symbol}: 4h MTF built ({len(candles_4h)} candles, {aligned}/{n} aligned)")
+            logger.info(f"[OPTIMIZE-V4.1] {symbol}: 4h MTF built ({len(candles_4h)} candles, {aligned}/{n} aligned)")
     except Exception as e:
-        logger.warning(f"[OPTIMIZE-V4] {symbol}: 4h MTF fetch failed ({e}) — MTF configs will be skipped")
+        logger.warning(f"[OPTIMIZE-V4.1] {symbol}: 4h MTF fetch failed ({e}) — MTF configs will be skipped")
 
     def _score(wr, pf, ev, dd):
         dd_sc   = max(0.0, 100.0 - dd * 5.0)
@@ -4058,7 +4060,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
             if "error" in train_r:
                 continue
             train_trades = train_r.get("total_trades", 0)
-            min_t = 150 if use_mtf else 250  # V4: MTF configs use lower threshold (150)
+            min_t = 10 if use_mtf else 20  # V4.1: 90-day window (20 relaxed/strict | 10 MTF)
             if train_trades < min_t:
                 continue  # Statistically insufficient — discard
 
@@ -4131,7 +4133,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
                 "is_strong":         is_strong,
             })
         except Exception as e:
-            logger.error(f"[OPTIMIZE-V4] Config error [{cfg['name']}] {symbol}: {e}")
+            logger.error(f"[OPTIMIZE-V4.1] Config error [{cfg['name']}] {symbol}: {e}")
 
     if not results:
         return {
@@ -4140,10 +4142,28 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
             "hint": "Increase dataset size or relax entry filters",
         }
 
-    # V4: Primary ranking = total P/L; WR >= 50% acts as stability gate
+    # V4.1: Tiered selection — MTF-first preference, quality targets: WR 52-60%, PF≥1.5, positive P/L, 20+ trades
     results.sort(key=lambda x: x["total_pl"], reverse=True)
-    qualified = [r for r in results if r["win_rate"] >= 50.0]
-    chosen = qualified[0] if qualified else results[0]
+    tiers = [
+        # T1: MTF ideal — WR 52-68%, PF≥1.5, positive P/L, 20+ trades
+        [r for r in results if r["filter_type"] == "mtf_strict"
+         and 52.0 <= r["win_rate"] <= 68.0 and r["profit_factor"] >= 1.5
+         and r["total_pl"] > 0 and r["total_trades"] >= 20],
+        # T2: Any ideal — WR 52-68%, PF≥1.5, positive P/L, 20+ trades
+        [r for r in results if 52.0 <= r["win_rate"] <= 68.0
+         and r["profit_factor"] >= 1.5 and r["total_pl"] > 0 and r["total_trades"] >= 20],
+        # T3: MTF + WR≥50% stability gate
+        [r for r in results if r["filter_type"] == "mtf_strict" and r["win_rate"] >= 50.0],
+        # T4: Any + WR≥50% stability gate
+        [r for r in results if r["win_rate"] >= 50.0],
+        # T5: Fallback — best total P/L overall
+        results,
+    ]
+    chosen = results[0]
+    for tier in tiers:
+        if tier:
+            chosen = max(tier, key=lambda x: x["total_pl"])
+            break
     strong = [r for r in results if r["is_strong"]]
 
     # ── Group by filter type ──────────────────────────────────────────────────
@@ -4168,7 +4188,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
     }
 
     logger.info(
-        f"[OPTIMIZE-V4] {symbol}: chosen={chosen['config_name']} ({chosen['filter_type']}) | "
+        f"[OPTIMIZE-V4.1] {symbol}: chosen={chosen['config_name']} ({chosen['filter_type']}) | "
         f"Train WR={chosen['win_rate']:.1f}% PF={chosen['profit_factor']:.2f} T={chosen['total_trades']} P/L=${chosen['total_pl']:.2f} | "
         f"Val WR={chosen['val_win_rate']:.1f}% PF={chosen['val_profit_factor']:.2f} T={chosen['val_total_trades']} P/L=${chosen['val_total_pl']:.2f} | "
         f"Strong={len(strong)}"
@@ -4192,7 +4212,7 @@ async def run_backtest_optimize(symbol: str, months: int = 24) -> Dict:
         "train_candles":   split_idx,
         "val_candles":     n - split_idx,
         "data_months":     months,
-        "min_trades_req":  "250 (relaxed/strict) | 150 (mtf_strict)",
+        "min_trades_req":  "20 (relaxed/strict) | 10 (mtf_strict)",
         "win_rate_target": 65.0,
         "strong_criteria": {"min_train_wr": 55, "min_val_wr": 50, "min_pf": 1.7, "max_dd": 20},
         "target_reached":  chosen["win_rate"] >= 65.0 and chosen["profit_factor"] >= 1.7,
@@ -4313,6 +4333,7 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
             all_highs = _precomputed["highs"]
             all_lows = _precomputed["lows"]
             all_volumes = _precomputed["volumes"]
+            all_opens = _precomputed.get("opens", [c["open"] for c in candles_1h])
             pre_rsi = _precomputed["rsi"]
             pre_macd = _precomputed["macd"]
             pre_bb = _precomputed["bb"]
@@ -4325,6 +4346,7 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
             # Vectorized O(n) precomputation using pandas
             _pre = precompute_indicators_vectorized(candles_1h)
             all_closes  = _pre["closes"]
+            all_opens   = _pre["opens"]
             all_highs   = _pre["highs"]
             all_lows    = _pre["lows"]
             all_volumes = _pre["volumes"]
@@ -4447,19 +4469,38 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
             bullish_signals = 0
             bearish_signals = 0
 
-            # RSI
-            if rsi < 38:   bullish_signals += 1
-            elif rsi > 62: bearish_signals += 1
-            if 45 < rsi < 65: bullish_signals += 0.5
-            if 35 < rsi < 55: bearish_signals += 0.5
+            # RSI Trend Zone (trend-following, not contrarian)
+            # Bullish zone: 40-70 (uptrend momentum, not yet overbought)
+            # Bearish zone: 30-60 (downtrend momentum, not yet oversold)
+            if 40 <= rsi <= 70: bullish_signals += 1.0
+            if 30 <= rsi <= 60: bearish_signals += 1.0
+            if rsi >= 55: bullish_signals += 0.5   # strong bullish push
+            if rsi <= 45: bearish_signals += 0.5   # strong bearish push
 
-            # MACD
+            # MACD (primary momentum signal)
             if macd["histogram"] > 0 and macd["macd"] > macd["signal"]: bullish_signals += 1.5
             elif macd["histogram"] < 0 and macd["macd"] < macd["signal"]: bearish_signals += 1.5
 
-            # Bollinger Bands
+            # MACD Histogram Acceleration (+0.5 when momentum is building)
+            if i >= 3 and pre_macd[i-3] is not None:
+                hist_p = pre_macd[i-3]["histogram"]
+                hist_c = macd["histogram"]
+                if hist_c > hist_p > 0: bullish_signals += 0.5   # accelerating up
+                elif hist_c < hist_p < 0: bearish_signals += 0.5  # accelerating down
+
+            # Bollinger Bands (price extension)
             if current_price < bb["lower"]: bullish_signals += 1
             elif current_price > bb["upper"]: bearish_signals += 1
+
+            # BB Width Expansion: trending regime filter (+1.5 when market is trending)
+            if i >= 15:
+                bb_w = bb["upper"] - bb["lower"]
+                bb_ws = [pre_bb[j]["upper"] - pre_bb[j]["lower"] for j in range(max(0, i-14), i) if pre_bb[j]]
+                if len(bb_ws) >= 5:
+                    avg_bb_w = sum(bb_ws) / len(bb_ws)
+                    if bb_w > avg_bb_w * 1.05:
+                        bullish_signals += 1.5
+                        bearish_signals += 1.5
 
             # EMA Trend Filter (primary trend direction)
             ema_bullish = ema20 > ema50 and current_price > ema20
@@ -4487,9 +4528,25 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
                         bullish_signals += 0.5
                         bearish_signals += 0.5
 
+            # Candle Body Quality: strong directional candle (+1.0)
+            if i < len(all_opens) and all_opens[i] is not None:
+                candle_open  = all_opens[i]
+                candle_range = all_highs[i] - all_lows[i]
+                if candle_range > 0:
+                    body      = all_closes[i] - candle_open
+                    body_pct  = abs(body) / candle_range
+                    if body > 0 and body_pct >= 0.35: bullish_signals += 1.0
+                    elif body < 0 and body_pct >= 0.35: bearish_signals += 1.0
+
             # EMA 200 HARD rule - only trade with macro trend
             ema200_long_ok  = (ema200 is None) or (current_price > ema200)
             ema200_short_ok = (ema200 is None) or (current_price < ema200)
+
+            # EMA20 Slope HARD filter: only trade when EMA20 is trending in signal direction
+            ema20_rising  = (i >= 6 and pre_ema20[i] is not None and pre_ema20[i-6] is not None
+                             and pre_ema20[i] > pre_ema20[i-6])
+            ema20_falling = (i >= 6 and pre_ema20[i] is not None and pre_ema20[i-6] is not None
+                             and pre_ema20[i] < pre_ema20[i-6])
 
             # Pullback entry filter: price within 0.8% of EMA20
             if use_pullback_entry and ema20:
@@ -4513,13 +4570,13 @@ async def run_backtest(symbol: str, days: int = 30, confidence_threshold: float 
             signal = None
             confidence_bt = 5.0
             if (bullish_signals >= signal_threshold and ema_bullish and ema200_long_ok
-                    and vol_ok and pullback_ok and rsi_long_ok and mtf_long_ok):
+                    and vol_ok and pullback_ok and rsi_long_ok and mtf_long_ok and ema20_rising):
                 signal = "LONG"
-                confidence_bt = min(10, 5 + bullish_signals * 0.6)
+                confidence_bt = min(10, 5 + bullish_signals * 0.5)
             elif (bearish_signals >= signal_threshold and ema_bearish and ema200_short_ok
-                    and vol_ok and pullback_ok and rsi_short_ok and mtf_short_ok):
+                    and vol_ok and pullback_ok and rsi_short_ok and mtf_short_ok and ema20_falling):
                 signal = "SHORT"
-                confidence_bt = min(10, 5 + bearish_signals * 0.6)
+                confidence_bt = min(10, 5 + bearish_signals * 0.5)
             
             if signal and confidence_bt >= confidence_threshold:
                 entry = apply_slippage(current_price, signal, True)
@@ -5574,7 +5631,7 @@ async def run_backtest_optimization(data: dict = {}):
     Tests 50+ TP/SL/signal/mode configurations and ranks by composite score.
     """
     symbols = data.get("symbols", OPTIMIZATION_SYMBOLS)  # Default to BTC + ETH only
-    months  = data.get("months", 24)
+    months  = data.get("months", 3)  # 90-day window
     all_results = {}
     
     for sym in symbols:
@@ -5666,11 +5723,13 @@ async def get_optimization_report():
         "optimization_symbols": OPTIMIZATION_SYMBOLS,
         "adx_threshold": "per-config (20-25)",
         "vol_filter": "per-config (1.0x-1.2x avg)",
-        "min_trades_required": 250,
-        "data_months": 24,
+        "min_trades_required": 20,
+        "data_months": 3,
+        "data_window": "90 days",
+        "starting_balance": 1000,
         "validation_split": "70% train / 30% validation",
         "filter_tiers": ["relaxed (ADX≥20, vol≥1.0×)", "strict (ADX≥25, vol≥1.2×)", "mtf_strict (+4h alignment)"],
-        "signal_enhancements": ["Price Momentum (3-candle)", "ATR Expansion", "MTF 4h trend"],
+        "signal_enhancements": ["RSI trend-zone", "BB expansion", "EMA slope gate", "Candle body", "MACD accel"],
         "tp_structure": "Partial: SL=1ATR | TP1=1ATR(50%) | TP2=1.5–3.5ATR(50%) | BE after TP1",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -5787,7 +5846,7 @@ async def trigger_optimization_now():
         try:
             for sym in OPTIMIZATION_SYMBOLS:
                 try:
-                    result = await run_backtest_optimize(sym, months=24)
+                    result = await run_backtest_optimize(sym, months=3)
                     await apply_best_backtest_config(sym, result)
                     best = result.get("best_config", {})
                     logger.info(
@@ -6749,7 +6808,7 @@ async def periodic_optimization_loop():
             try:
                 for sym in OPTIMIZATION_SYMBOLS:
                     try:
-                        result = await run_backtest_optimize(sym, months=24)
+                        result = await run_backtest_optimize(sym, months=3)
                         await apply_best_backtest_config(sym, result)
                         best = result.get("best_config", {})
                         logger.info(
